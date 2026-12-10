@@ -1,0 +1,18 @@
+services:
+  relay:
+    image: ghcr.io/izerok/ds-bot-relay:latest
+    container_name: ds-bot-relay
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    volumes:
+      - ./data:/data
+    environment:
+      - PORT=8787
+      - DSBOT_LINK_DATA=/data/devices.json
+      # The relay speaks plain ws://. Put it behind a TLS proxy for
+      # phones (wss://), and set this only behind a proxy that writes
+      # X-Forwarded-For:
+      # - DSBOT_LINK_TRUST_PROXY=1
+      # Auth defaults to off (anonymous) for self-hosting; see
+      # link/README.md for DSBOT_LINK_AUTH_MODE and the other options.
