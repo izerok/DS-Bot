@@ -1,0 +1,129 @@
+# Docker · relay build & push to GHCR (izerok/ds-bot-relay)
+#
+# Purpose: build the DS Bot Relay Server image from the fork's main branch
+# and push it to the fork owner's GHCR as a PUBLIC image. Upstream ships
+# no relay image at all (link/ has only source; the only hosted relay is
+# the official wss://relay.dsbot.app), so this workflow is the fork's
+# replacement for self-hosting the relay.
+#
+# What the image is (checked 2026-12-10 against link/README.md and
+# link/server/*.ts): Node 24, `node server/main.ts`, plain ws:// on port
+# 8787 at /v1/link, GET /healthz (200 'ok'), GET /v1/auth-info, and the
+# browser-remote web app at /web/ (built from mobile/ with
+# `npm run export:web`). The server forwards encrypted frames only and
+# cannot read chats. Auth defaults to off (anonymous) for self-hosting.
+#
+# Build steps: build docker/relay/Dockerfile (multi-stage: web export,
+# production deps, runtime), then start the built image and check
+# /healthz, /v1/auth-info and /web/ before pushing anything. The image is
+# only pushed after those checks pass.
+#
+# Hard boundaries (checkable before running, grep this file):
+# - Trigger is workflow_dispatch only (manual); it never runs on push/tag.
+# - Build job permission is contents: read + packages: write only.
+# - No secrets are read anywhere in the steps below (GHCR login uses the
+#   workflow's own GITHUB_TOKEN).
+# - No changes to upstream, no changes to the app code: only the relay
+#   Dockerfile, its compose file + README, and this file are added to the
+#   fork. The fork's main is already at upstream main 6b33b98c (plus the
+#   fork's own workflow files), so no sync is needed for this build.
+# - Visibility: after the first push, the package is flipped to public
+#   with a best-effort API call (continue-on-error). If that call cannot
+#   run under GITHUB_TOKEN, the user flips it once in the web UI:
+#   ghcr.io/izerok/ds-bot-relay -> Package settings -> Change visibility
+#   -> Public. Until then the image exists but is private.
+#
+# To run: Actions tab -> "Docker · relay build & push to GHCR" ->
+# Run workflow -> branch main -> Run. Tags pushed:
+# ghcr.io/izerok/ds-bot-relay:latest and
+# ghcr.io/izerok/ds-bot-relay:sha-<commit>.
+
+name: Docker · relay build & push to GHCR
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: docker-relay-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: Build, test, push relay image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      IMAGE: ghcr.io/izerok/ds-bot-relay
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Record image metadata
+        id: build-meta
+        run: |
+          set -euo pipefail
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build relay image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/relay/Dockerfile
+          tags: ds-bot-relay:test
+          labels: org.opencontainers.image.revision=${{ steps.build-meta.outputs.sha }}
+          load: true
+          push: false
+          cache-from: type=gha,scope=docker-relay
+          cache-to: type=gha,mode=max,scope=docker-relay
+
+      - name: Test the built image
+        run: |
+          set -euo pipefail
+          docker run -d --name relay-test -p 127.0.0.1:8787:8787 ds-bot-relay:test
+          trap 'docker stop relay-test >/dev/null 2>&1; docker rm relay-test >/dev/null 2>&1' EXIT
+          ok=""
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8787/healthz >/dev/null 2>&1; then ok=1; break; fi
+            sleep 1
+          done
+          [ -n "$ok" ] || { echo "relay did not become healthy"; docker logs relay-test; exit 1; }
+          curl -fsS http://127.0.0.1:8787/healthz
+          curl -fsS http://127.0.0.1:8787/v1/auth-info
+          curl -fsS http://127.0.0.1:8787/web/ | head -c 300; echo
+          docker logs relay-test | grep -F "DS Bot link Server:"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag and push
+        run: |
+          set -euo pipefail
+          sha="${{ steps.build-meta.outputs.sha }}"
+          docker tag ds-bot-relay:test "$IMAGE:sha-$sha"
+          docker push "$IMAGE:sha-$sha"
+          docker tag ds-bot-relay:test "$IMAGE:latest"
+          docker push "$IMAGE:latest"
+          docker buildx imagetools inspect "$IMAGE:latest"
+
+      - name: Make the package public (best effort)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # GITHUB_TOKEN may not be allowed to change package visibility;
+          # if this fails, flip it once in the web UI (see the file header).
+          gh api -X PATCH user/packages/container/ds-bot-relay -f visibility=public --jq '{name, visibility}' || echo "visibility flip needs the web UI"
