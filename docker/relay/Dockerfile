@@ -17,6 +17,12 @@
 FROM node:24-bookworm-slim AS web
 WORKDIR /src
 COPY ds-bot/package.json ./ds-bot/package.json
+# Metro (mobile/metro.config.js) lists ../ds-bot/src/client and
+# ../ds-bot/src/shared as watch folders and stats them at startup, so
+# they must exist in the build context even though only package.json's
+# version is read by app.config.js.
+COPY ds-bot/src/client ./ds-bot/src/client
+COPY ds-bot/src/shared ./ds-bot/src/shared
 COPY link/package.json link/package-lock.json ./link/
 COPY mobile/package.json mobile/package-lock.json ./mobile/
 RUN npm ci --no-fund --no-audit --prefix link \
